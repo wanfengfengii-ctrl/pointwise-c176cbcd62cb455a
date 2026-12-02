@@ -11,6 +11,7 @@ from urllib.request import Request, urlopen
 from delivery.http import serve_http
 from delivery.issue import create_releases_schema
 from editions.store import create_drafts_schema
+from playback.live import create_live_schema, recover_live_listens
 from playback.output import LocalSampleSink
 from playback.receipts import create_receipts_schema
 from recordings.bootstrap import initialize_sample_recordings
@@ -30,13 +31,23 @@ def initialize_database(path: str | Path, *, seed: bool = True) -> None:
         create_drafts_schema(db)
         create_receipts_schema(db)
         create_releases_schema(db)
+        create_live_schema(db)
         if seed:
             initialize_sample_recordings(db)
+        # Reopening the same library leaves no running receiver behind: any
+        # still-unfinished live listen is treated as cancelled.
+        recover_live_listens(db)
 
 
 @contextmanager
-def _demo_service(path: Path, limit: int | None = None):
-    with serve_http(lambda: connect_database(path), sink_factory=lambda: LocalSampleSink(limit)) as server:
+def _demo_service(path: Path, sinks=None):
+    if sinks is None:
+        factory = lambda: LocalSampleSink()
+    elif callable(sinks):
+        factory = sinks
+    else:
+        factory = lambda: LocalSampleSink(sinks)
+    with serve_http(lambda: connect_database(path), sink_factory=factory) as server:
         thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05})
         thread.start()
         try:
@@ -55,14 +66,113 @@ def _exchange(base: str, path: str, status: int, payload: dict | None = None) ->
         response = error
     with response:
         body = json.load(response)
-        if response.status != status:
-            raise RuntimeError(f'{path} returned {response.status}, expected {status}: {body}')
+        actual = response.status
+        if actual != status:
+            raise RuntimeError(f'{path} returned {actual}, expected {status}: {body}')
         return body
+
+
+def _exchange_any(base: str, path: str, statuses: tuple[int, ...], payload: dict | None = None):
+    data = json.dumps(payload).encode('utf-8') if payload is not None else None
+    request = Request(base + path, data=data, headers={'Content-Type': 'application/json'})
+    try:
+        response = urlopen(request, timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        body = json.load(response)
+        actual = response.status
+        if actual not in statuses:
+            raise RuntimeError(f'{path} returned {actual}, expected one of {statuses}: {body}')
+        return actual, body
 
 
 def _expect(actual, expected) -> None:
     if actual != expected:
         raise RuntimeError(f'expected {expected!r}, received {actual!r}')
+
+
+def _demo_live(path: Path, base_cuts, tail_listen, live_listen, blocked_beat):
+    """Exercise the listen-while-signing path against the real HTTP service."""
+    from queue import Queue
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    class GatedSink(LocalSampleSink):
+        def __init__(self, beat):
+            super().__init__()
+            self.blocked_beat = beat
+            self.entered = Event()
+            self.resume = Event()
+            self.attempts = []
+
+        def accept(self, beat, sample):
+            self.attempts.append((beat, sample))
+            if beat == self.blocked_beat:
+                self.entered.set()
+                if not self.resume.wait(20):
+                    raise TimeoutError('receiver gate was not released')
+            return super().accept(beat, sample)
+
+    gate = GatedSink(blocked_beat)
+    receivers: Queue = Queue()
+    receivers.put(LocalSampleSink())
+    receivers.put(gate)
+    with _demo_service(path, receivers.get_nowait) as base:
+        draft = _exchange(base, '/drafts', 201, {'cuts': base_cuts})
+        target = {'draft_id': draft['draft_id']}
+        tail = _exchange(base, '/listens', 200, {**target, **tail_listen})
+        pool = ThreadPoolExecutor(max_workers=1)
+        pending = pool.submit(_exchange_any, base, '/listens', (200, 202),
+                              {**target, **live_listen, "live": True})
+        try:
+            if not gate.entered.wait(10):
+                raise RuntimeError('receiver never reached the blocked beat')
+            waiting = _exchange(base, f"/drafts/{draft['draft_id']}/coverage", 200)
+            query_status, query = _exchange_any(base, f"/listens/{live_listen['request_id']}", (200, 202))
+            replay_status, replay = _exchange_any(base, '/listens', (200, 202),
+                                                  {**target, **live_listen, "live": True})
+            signed = _exchange(base, '/releases', 201, target)
+            cancelled = _exchange(base, f"/listens/{live_listen['request_id']}/cancel", 200, {})
+            after_cancel = _exchange(base, '/releases', 409, target)
+        finally:
+            gate.resume.set()
+        early_status, early = pending.result(timeout=15)
+    _expect(tail['delivered'], [1, 3])
+    _expect(waiting['missing'], [])
+    _expect((query_status, query['delivered']), (202, [0, 1]))
+    _expect((replay_status, replay), (202, query))
+    _expect(signed['receipt_ids'], [live_listen['request_id'], tail_listen['request_id']])
+    _expect(signed['receipt_uses'], [
+        {'receipt_id': live_listen['request_id'], 'used': [0, 1]},
+        {'receipt_id': tail_listen['request_id'], 'used': [1, 3]},
+    ])
+    _expect(cancelled['status'], 'cancelled')
+    _expect(after_cancel['missing'], [[0, 1]])
+    _expect(gate.attempts, [(0, 4), (1, 6)])
+    _expect(early_status in (200, 202), True)
+    expected = {'waiting_missing': [], 'query_delivered': [0, 1],
+                'signed_uses': [{'receipt_id': live_listen['request_id'], 'used': [0, 1]},
+                                {'receipt_id': tail_listen['request_id'], 'used': [1, 3]}],
+                'after_cancel_missing': [[0, 1]]}
+    actual = {'waiting_missing': waiting['missing'], 'query_delivered': query['delivered'],
+              'signed_uses': signed['receipt_uses'], 'after_cancel_missing': after_cancel['missing']}
+    _expect(actual, expected)
+    print('POINTWISE_SCENARIO ' + json.dumps({
+        'case_id': 'live-listen.sign_during_wait_then_cancel',
+        'input': {'cuts': base_cuts, 'tail': tail_listen, 'live': live_listen,
+                  'blocked_beat': blocked_beat},
+        'expected': expected, 'actual': actual,
+        'downstream_expected': {'samples': [4, 6, 8], 'tail_delivered': [1, 3],
+                                'live_attempts': [(0, 4), (1, 6)]},
+        'downstream_actual': {'samples': signed['samples'], 'tail_delivered': tail['delivered'],
+                              'live_attempts': gate.attempts},
+        'code_paths': ['playback/live.py', 'qualification/evidence.py',
+                       'qualification/decision.py', 'delivery/package.py',
+                       'delivery/http.py', 'live_listen_fixture.py'],
+        'oracle': 'q 确认拍 0 后停在拍 1；覆盖由 tail 补足后先签件，q 用据 [0,1)，tail 用据 [1,3)。'
+                  '随后取消 q，覆盖退回欠 [0,1)，已签件仍保留原用据，迟到回报不入账。',
+    }, ensure_ascii=False, separators=(',', ':')))
 
 
 def _demo() -> None:
@@ -90,6 +200,10 @@ def _demo() -> None:
             original = _exchange(base, f"/releases/{release['release_id']}", 200)
             recovered = [_exchange(base, f"/listens/{item['receipt_id']}", 200) for item in (first, second)]
             replay = _exchange(base, '/listens', 200, first_request)
+        live_pack = Path(directory) / 'live.sqlite3'
+        initialize_database(live_pack)
+        _demo_live(live_pack, case['first_cuts'], case['live_tail'], case['live_waiting'],
+                   case['live_blocked_beat'])
 
     _expect(draft['samples'], [4, 6, 8])
     _expect(first['samples'], [4, 6])

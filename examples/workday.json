@@ -4,5 +4,8 @@
   "next_cuts": [{"recording_id": "B", "start": 1, "end": 3}],
   "first_listen": {"request_id": "q1", "start": 0, "end": 3},
   "stop_after": 2,
-  "resume_listen": {"request_id": "q2", "start": 2, "end": 3}
+  "resume_listen": {"request_id": "q2", "start": 2, "end": 3},
+  "live_tail": {"request_id": "tail", "start": 1, "end": 3},
+  "live_waiting": {"request_id": "q", "start": 0, "end": 3},
+  "live_blocked_beat": 1
 }

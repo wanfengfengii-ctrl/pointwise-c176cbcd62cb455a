@@ -7,10 +7,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote
 
 from delivery.issue import IssuedRelease, issue_release
+from delivery.package import package_dict
 from delivery.readback import ReleaseNotFound, retrieve_release
 from editions.edit import CutSpec
 from editions.freeze import freeze_draft
 from editions.store import DraftNotFound
+from playback.live import LiveRegistry, find_live, live_response
 from playback.output import LocalSampleSink, SampleSink
 from playback.receipts import ListenReceipt, ReceiptNotFound, get_receipt
 from playback.requests import ListenConflict, ListenRequest, listen
@@ -74,10 +76,20 @@ def _receipt_body(receipt: ListenReceipt) -> dict:
 
 
 def _release_body(release: IssuedRelease) -> dict:
-    return {'release_id': release.release_id, **asdict(release.package)}
+    return {'release_id': release.release_id, **package_dict(release.package)}
 
 
-def _post(db: sqlite3.Connection, path: str, body: dict, sink_factory: Callable[[], SampleSink]):
+def _live_flag(body: dict) -> bool:
+    live = body.get('live', False)
+    if not isinstance(live, bool):
+        raise ValueError('live must be a boolean')
+    return live
+
+
+def _post(
+    db: sqlite3.Connection, path: str, body: dict,
+    sink_factory: Callable[[], SampleSink], live_registry: LiveRegistry,
+):
     if path == '/recordings':
         recording = register_recording(db, _text(body.get('recording_id')),
                                        body.get('sample_rate'), body.get('samples'))
@@ -98,8 +110,11 @@ def _post(db: sqlite3.Connection, path: str, body: dict, sink_factory: Callable[
             'origins': [dict(beat=beat, **asdict(origin)) for beat, origin in enumerate(result.origins)],
         }
     if path == '/listens':
-        request = ListenRequest(_text(body.get('request_id')), _positive_id(body.get('draft_id')),
-                                body.get('start'), body.get('end'))
+        request_id = _text(body.get('request_id'))
+        draft_id = _positive_id(body.get('draft_id'))
+        if _live_flag(body):
+            return live_registry.start(db, request_id, draft_id, body.get('start'), body.get('end'))
+        request = ListenRequest(request_id, draft_id, body.get('start'), body.get('end'))
         return 200, _receipt_body(listen(db, request, sink_factory))
     if path == '/releases':
         return 201, _release_body(issue_release(db, _positive_id(body.get('draft_id'))))
@@ -110,7 +125,11 @@ def _get(db: sqlite3.Connection, path: str):
     parts = path.split('/')[1:]
     match parts:
         case ['listens', receipt_id] if receipt_id:
-            return 200, _receipt_body(get_receipt(db, unquote(receipt_id, errors='strict')))
+            request_id = unquote(receipt_id, errors='strict')
+            live = find_live(db, request_id)
+            if live is not None:
+                return live_response(live)
+            return 200, _receipt_body(get_receipt(db, request_id))
         case ['drafts', draft_id, 'coverage']:
             snapshot = get_coverage(db, _path_id(draft_id, DraftNotFound))
             return 200, {
@@ -127,10 +146,18 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f'invalid JSON constant {value}')
 
 
+def _is_cancel_path(path: str) -> bool:
+    parts = path.split('/')
+    return len(parts) == 4 and parts[1] == 'listens' and bool(parts[2]) and parts[3] == 'cancel'
+
+
 def make_handler(
     database_factory: Callable[[], sqlite3.Connection],
     sink_factory: Callable[[], SampleSink] = LocalSampleSink,
+    live_registry: LiveRegistry | None = None,
 ) -> type[BaseHTTPRequestHandler]:
+    registry = live_registry or LiveRegistry(database_factory, sink_factory)
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             return
@@ -161,13 +188,19 @@ def make_handler(
         def _run(self, *, write: bool) -> None:
             path = self.path.partition('?')[0]
             try:
-                if write and path not in ('/recordings', '/drafts', '/listens', '/releases'):
-                    raise _RouteNotFound(path)
-                with closing(database_factory()) as db:
-                    if write:
-                        status, payload = _post(db, path, self._body(), sink_factory)
-                    else:
-                        status, payload = _get(db, path)
+                if write and _is_cancel_path(path):
+                    with closing(database_factory()) as db:
+                        self._body()
+                        request_id = unquote(path.split('/')[2], errors='strict')
+                        status, payload = registry.cancel(db, request_id)
+                else:
+                    if write and path not in ('/recordings', '/drafts', '/listens', '/releases'):
+                        raise _RouteNotFound(path)
+                    with closing(database_factory()) as db:
+                        if write:
+                            status, payload = _post(db, path, self._body(), sink_factory, registry)
+                        else:
+                            status, payload = _get(db, path)
             except CoverageIncomplete as error:
                 status, payload = 409, {'error': 'coverage_incomplete', 'missing': error.missing}
             except tuple(_ERROR_RESPONSES) as error:

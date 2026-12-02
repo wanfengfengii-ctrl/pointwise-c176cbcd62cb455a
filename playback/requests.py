@@ -3,13 +3,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from editions.store import load_frozen_draft
+from playback.live import ListenConflict, find_live
 from playback.output import LocalSampleSink, SampleSink, deliver_prefix
 from playback.receipts import ListenReceipt, find_receipt, save_receipt
 from recordings.ranges import FrameRange, validate_frame_range
-
-
-class ListenConflict(RuntimeError):
-    pass
 
 
 @dataclass(frozen=True)
@@ -38,6 +35,10 @@ def listen(
                     or existing.requested != FrameRange(request.start, request.end)):
                 raise ListenConflict(request.request_id)
             return existing
+        if find_live(db, request.request_id) is not None:
+            # The number already names a live listen; a plain replay would
+            # either resume it or change its live/non-live discipline.
+            raise ListenConflict(request.request_id)
 
         draft = load_frozen_draft(db, request.draft_id)
         window = validate_frame_range(request.start, request.end, draft.timeline.length)
