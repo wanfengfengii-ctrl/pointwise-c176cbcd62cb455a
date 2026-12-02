@@ -1,0 +1,8 @@
+{
+  "supplement": {"recording_id": "B", "sample_rate": 8000, "samples": [6, 4, 10]},
+  "first_cuts": [{"recording_id": "A", "start": 1, "end": 4}],
+  "next_cuts": [{"recording_id": "B", "start": 1, "end": 3}],
+  "first_listen": {"request_id": "q1", "start": 0, "end": 3},
+  "stop_after": 2,
+  "resume_listen": {"request_id": "q2", "start": 2, "end": 3}
+}
